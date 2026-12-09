@@ -1,33 +1,56 @@
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const cheerio = require("cheerio");
 
-// Website configuration
+const { extractBookDetails } = require("./extractor");
+
+// Project paths
 const BASE_URL = "https://books.toscrape.com/";
 
 const CACHE_DIR = path.join(__dirname, "..", "cache");
 const OUTPUT_DIR = path.join(__dirname, "..", "output");
 
+const URLS_FILE = path.join(
+    OUTPUT_DIR,
+    "discovered-urls.json"
+);
+
+const RAW_OUTPUT = path.join(
+    OUTPUT_DIR,
+    "raw-books.json"
+);
+
+// Identify our scraper
 const USER_AGENT =
     "FlyRankInternship-BE05/1.0 (educational web scraper)";
 
-// Wait between real website requests
+// Delay between real requests
 const sleep = (ms) =>
     new Promise((resolve) => setTimeout(resolve, ms));
 
-// Fetch HTML or read from cache
+// Generate a unique cache filename for each URL
+function getCacheFilename(url) {
+    const hash = crypto
+        .createHash("sha256")
+        .update(url)
+        .digest("hex");
+
+    return `book-${hash}.html`;
+}
+
+// Fetch HTML or reuse cached HTML
 async function getPage(url, filename) {
     const cacheFile = path.join(CACHE_DIR, filename);
 
-    // Use cached HTML if available
+    // Check cache first
     if (fs.existsSync(cacheFile)) {
-        const html = fs.readFileSync(cacheFile, "utf-8");
-
         console.log(`CACHE HIT: ${filename}`);
-        return html;
+
+        return fs.readFileSync(cacheFile, "utf-8");
     }
 
-    // Wait before making a real request
+    // Wait before a real network request
     await sleep(500);
 
     console.log(`FETCH: ${url}`);
@@ -42,7 +65,7 @@ async function getPage(url, filename) {
 
     if (response.status !== 200) {
         throw new Error(
-            `HTTP ${response.status} while fetching ${url}`
+            `HTTP ${response.status}: ${url}`
         );
     }
 
@@ -51,74 +74,147 @@ async function getPage(url, filename) {
     fs.writeFileSync(cacheFile, html, "utf-8");
 
     console.log(`FETCH SUCCESS: ${filename}`);
-    console.log(`Response size: ${Buffer.byteLength(html)} bytes`);
 
     return html;
 }
 
-// Discover books across three catalogue pages
-async function discoverBooks() {
+// Identify which catalogue page contains each book
+function buildSourcePageMap() {
+    const sourceMap = new Map();
+
+    for (let page = 1; page <= 3; page++) {
+        const catalogueFile = path.join(
+            CACHE_DIR,
+            `catalogue-page-${page}.html`
+        );
+
+        if (!fs.existsSync(catalogueFile)) {
+            throw new Error(
+                `Missing catalogue cache: ${catalogueFile}`
+            );
+        }
+
+        const html = fs.readFileSync(
+            catalogueFile,
+            "utf-8"
+        );
+
+        const $ = cheerio.load(html);
+
+        const sourcePage =
+            page === 1 ?
+            BASE_URL :
+            new URL(
+                `catalogue/page-${page}.html`,
+                BASE_URL
+            ).href;
+
+        $(".product_pod h3 a").each((index, element) => {
+            const href = $(element).attr("href");
+
+            if (href) {
+                const productUrl = new URL(
+                    href,
+                    sourcePage
+                ).href;
+
+                sourceMap.set(productUrl, sourcePage);
+            }
+        });
+    }
+
+    return sourceMap;
+}
+
+// Main extraction process
+async function extractAllBooks() {
     try {
         fs.mkdirSync(CACHE_DIR, { recursive: true });
         fs.mkdirSync(OUTPUT_DIR, { recursive: true });
 
-        let currentUrl = BASE_URL;
-        let cataloguePages = 0;
+        // Read discovered URLs
+        if (!fs.existsSync(URLS_FILE)) {
+            throw new Error(
+                "discovered-urls.json not found. Complete Stage 2 first."
+            );
+        }
 
-        const allBookUrls = new Set();
+        const bookUrls = JSON.parse(
+            fs.readFileSync(URLS_FILE, "utf-8")
+        );
 
-        while (currentUrl && cataloguePages < 3) {
-            cataloguePages++;
+        console.log(`Total discovered URLs: ${bookUrls.length}`);
 
-            console.log(`\nProcessing catalogue page ${cataloguePages}`);
+        // Build source page mapping
+        const sourcePageMap = buildSourcePageMap();
 
-            const filename = `catalogue-page-${cataloguePages}.html`;
+        const rawBooks = [];
 
-            const html = await getPage(currentUrl, filename);
+        let successfulPages = 0;
 
-            const $ = cheerio.load(html);
+        // Visit every book page
+        for (let i = 0; i < bookUrls.length; i++) {
+            const productUrl = bookUrls[i];
 
-            // Extract book links
-            $(".product_pod h3 a").each((index, element) => {
-                const href = $(element).attr("href");
+            console.log(
+                `\nProcessing book ${i + 1}/${bookUrls.length}`
+            );
 
-                if (href) {
-                    const absoluteUrl = new URL(href, currentUrl).href;
-                    allBookUrls.add(absoluteUrl);
-                }
-            });
+            const filename = getCacheFilename(productUrl);
 
-            // Find the catalogue's own Next link
-            const nextLink = $("li.next a").attr("href");
+            try {
+                // Fetch or load cached detail HTML
+                const html = await getPage(
+                    productUrl,
+                    filename
+                );
 
-            if (nextLink) {
-                currentUrl = new URL(nextLink, currentUrl).href;
-            } else {
-                currentUrl = null;
+                // Find the source catalogue page
+                const sourcePage =
+                    sourcePageMap.get(productUrl) || null;
+
+                // Extract all eight raw fields
+                const book = extractBookDetails(
+                    html,
+                    productUrl,
+                    sourcePage
+                );
+
+                rawBooks.push(book);
+
+                successfulPages++;
+
+            } catch (error) {
+                console.error(
+                    `FAILED: ${productUrl}`,
+                    error.message
+                );
             }
         }
 
-        // Save discovered URLs
-        const bookUrls = Array.from(allBookUrls);
-
-        const outputFile = path.join(
-            OUTPUT_DIR,
-            "discovered-urls.json"
-        );
-
+        // Save raw records
         fs.writeFileSync(
-            outputFile,
-            JSON.stringify(bookUrls, null, 2),
+            RAW_OUTPUT,
+            JSON.stringify(rawBooks, null, 2),
             "utf-8"
         );
 
-        // Print assignment checkpoint
-        console.log("\n========== STAGE 2 REPORT ==========");
-        console.log(`catalogue_pages=${cataloguePages}`);
-        console.log(`discovered=${bookUrls.length}`);
-        console.log(`unique_urls=${allBookUrls.size}`);
-        console.log(`Saved to: ${outputFile}`);
-        console.log("===================================");
+        // Print Stage 3 report
+        console.log("\n========== STAGE 3 REPORT ==========");
+        console.log(`discovered_urls=${bookUrls.length}`);
+        console.log(`detail_pages=${successfulPages}`);
+        console.log(`raw_records=${rawBooks.length}`);
+        console.log(`failed_pages=${bookUrls.length - successfulPages}`);
+        console.log(`Saved to: ${RAW_OUTPUT}`);
+        console.log("====================================");
+
+        // Display one sample record
+        if (rawBooks.length > 0) {
+            console.log("\nSAMPLE RAW RECORD:");
+            console.log(
+                JSON.stringify(rawBooks[0], null, 2)
+            );
+        }
 
     } catch (error) {
         console.error("SCRAPER ERROR:", error.message);
@@ -126,5 +222,5 @@ async function discoverBooks() {
     }
 }
 
-// Run scraper
-discoverBooks();
+// Start scraper
+extractAllBooks();
