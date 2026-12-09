@@ -1,0 +1,15 @@
+{
+  "project": "BE-05 The Polite Scraper",
+  "started_at": "2026-12-09T05:04:37.226Z",
+  "completed_at": "2026-12-09T05:04:37.840Z",
+  "duration_seconds": 0.61,
+  "discovered_urls": 60,
+  "successful_pages": 60,
+  "failed_pages": 0,
+  "raw_records": 60,
+  "retries_per_request": 3,
+  "request_timeout_ms": 10000,
+  "polite_delay_ms": 500,
+  "failures": [],
+  "status": "SUCCESS"
+}
